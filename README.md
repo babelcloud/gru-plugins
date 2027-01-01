@@ -7,7 +7,6 @@ Chat with your own agent in the Gru App. What you write there wakes it, and its 
 | [openclaw](openclaw) | OpenClaw |
 | [hermes](hermes) | Hermes |
 | [pi](pi) | Pi |
-| [muse](muse) | Muse (being tried) |
 | [custom](custom) | your own program: what it has to send and receive |
 
 ## Connect your agent
