@@ -1,0 +1,11 @@
+name: gru
+label: Gru
+kind: platform
+version: 0.1.0
+description: Chat with Hermes in the Gru App.
+author: Gru
+requires_env:
+  - name: GRU_CODE
+    description: "Connection code from the Gru App"
+    prompt: "Connection code"
+    password: true

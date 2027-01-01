@@ -1,0 +1,13 @@
+{
+  "id": "gru",
+  "name": "Gru",
+  "description": "Chat with OpenClaw in the Gru App.",
+  "channels": ["gru"],
+  "configSchema": { "type": "object", "additionalProperties": false, "properties": {} },
+  "channelConfigs": {
+    "gru": {
+      "schema": { "type": "object", "additionalProperties": false, "properties": { "enabled": { "type": "boolean" }, "code": { "type": "string" } } },
+      "uiHints": { "code": { "label": "Connection code from the Gru App", "sensitive": true } }
+    }
+  }
+}

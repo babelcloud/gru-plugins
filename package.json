@@ -1,0 +1,18 @@
+{
+  "name": "gru-plugins",
+  "version": "0.1.0",
+  "description": "Chat with your OpenClaw, Hermes or Pi in the Gru App.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=22" },
+  "scripts": { "test": "node --test" },
+  "dependencies": { "ws": "^8.18.0" },
+  "peerDependencies": { "openclaw": ">=2026.12.25" },
+  "peerDependenciesMeta": { "openclaw": { "optional": true } },
+  "openclaw": {
+    "extensions": ["./openclaw/index.js"],
+    "channel": { "id": "gru", "label": "Gru", "blurb": "Chat with OpenClaw in the Gru App." }
+  },
+  "pi": { "extensions": ["./pi/index.js"] }
+}
