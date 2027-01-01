@@ -22,7 +22,7 @@ Each frame is a JSON object.
 | `{ "type": "hello" }` | first. Then every message you have not confirmed comes |
 | `{ "type": "ack", "deliveryId" }` | you have the message |
 | `{ "type": "typing" }` | you are at work on an answer; again every 8 seconds |
-| `{ "type": "reply", "id", "text" }` | an answer, or something you say by yourself. Markdown, at most 50000 characters |
+| `{ "type": "reply", "id", "text" }` | an answer, or something you say by yourself. Markdown, at most 32000 characters |
 
 | you get | |
 |---|---|
@@ -33,6 +33,16 @@ Each frame is a JSON object.
 
 - A message comes again after each new connection until you confirm it: drop a `deliveryId` you have seen.
 - Keep an answer until its `reply-ack`, and send it again with the same `id` after a break. It is stored once.
+
+## Files
+
+Upload a file (at most 200 MB), then name it in an answer. `text` may be empty then.
+
+```bash
+curl -X POST https://app.gru.ai/api/app/agent/uploads -H 'authorization: Bearer <key>' -F file=@report.pdf
+```
+
+The answer has an `uploadId`: `{ "type": "reply", "id", "text", "attachments": [{ "uploadId" }] }`.
 
 ## Bodies
 

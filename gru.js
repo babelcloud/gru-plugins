@@ -14,7 +14,7 @@ const MAX_SEEN = 1000;
 class CodeRefused extends Error {}
 
 /** The address and key that `code` was traded for. `file` keeps them, since a code works once. Without a code: what is kept. */
-async function credentials(code, file) {
+export async function credentials(code, file) {
   const kept = await readFile(file, "utf8").then(JSON.parse, () => null);
   const id = code && createHash("sha256").update(code).digest("hex");
   if (kept?.key && (!id || kept.code === id)) return kept;
@@ -65,7 +65,7 @@ export function connectGru({ code, file, onMessage, onState = () => {}, log = ()
     mine.on("open", () => {
       wait = 1000;
       send({ type: "hello" });
-      for (const [id, text] of answers) send({ type: "reply", id, text });
+      for (const answer of answers.values()) send(answer);
       ping = setInterval(() => {
         if (!alive) return mine.terminate();
         alive = false;
@@ -113,11 +113,25 @@ export function connectGru({ code, file, onMessage, onState = () => {}, log = ()
 
   void open();
   return {
-    reply(text) {
+    /** `attachments` are what `upload` gave, as `{ uploadId }`. */
+    reply(text, attachments = []) {
       const id = randomUUID();
-      answers.set(id, text);
-      send({ type: "reply", id, text });
+      const answer = { type: "reply", id, text, ...(attachments.length ? { attachments } : {}) };
+      answers.set(id, answer);
+      send(answer);
       return id;
+    },
+    /** A file for an answer. Tries again for some minutes while Gru is away. */
+    async upload(blob, name) {
+      for (let tries = 0, pause = 1000; ; tries++, pause = Math.min(pause * 2, RETRY_MAX_MS)) {
+        const { url, key } = await credentials(undefined, file);
+        const form = new FormData();
+        form.set("file", blob, name);
+        const answer = await fetch(new URL("/api/app/agent/uploads", url.replace(/^ws/, "http")), { method: "POST", headers: { authorization: `Bearer ${key}` }, body: form }).catch(() => null);
+        if (answer?.ok) return (await answer.json()).uploadId;
+        if (closed || tries === 12 || (answer && answer.status < 500)) throw new Error(answer ? `Gru answered ${answer.status}` : "Gru could not be reached");
+        await new Promise((done) => setTimeout(done, pause));
+      }
     },
     typing: () => send({ type: "typing" }),
     close() {
