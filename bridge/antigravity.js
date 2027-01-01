@@ -7,6 +7,7 @@ import { ABOUT, Ended, ForOwner, startProgram } from "./rpc.js";
 
 /** Where its installer puts it, which is not always on the PATH. */
 const INSTALLED = join(homedir(), ".local", "bin", "agy");
+const BODIES = "gru_bodies";
 const AUTH_REQUIRED = -32000;
 /** The freest one that still asks before what cannot be undone. Which are there depends on the computer and the account. */
 const MODES = ["auto", "accept-edits"];
@@ -14,15 +15,18 @@ const MODES = ["auto", "accept-edits"];
 export const name = "Antigravity";
 
 /** As in codex.js. */
-export async function start({ folder, session, onSession, onAnswer, onIdle, onExit }) {
-  let said = "", running = 0, isTold = Boolean(session), id = null;
+export async function start({ folder, session, bodies, onSession, onAnswer, onIdle, onExit }) {
+  let said = "", refused = "", running = 0, isTold = Boolean(session), id = null;
   const between = progress(onAnswer);
   const program = startProgram({
     command: process.env.GRU_AGY || (existsSync(INSTALLED) ? INSTALLED : "agy"), args: ["acp"], cwd: folder, onExit: () => { between.done(); onExit(); },
     onRequest: (method, params) => {
       if (method !== "session/request_permission") return null;
-      const no = params.options.find(({ kind }) => kind === "reject_once");
-      return { outcome: no ? { outcome: "selected", optionId: no.optionId } : { outcome: "cancelled" } };
+      // The owner gave it its bodies to use. Everything else would wait for somebody at this computer.
+      const wanted = params.toolCall?.rawInput?.ServerName === BODIES ? "allow_once" : "reject_once";
+      if (wanted === "reject_once") refused = params.toolCall?.title ?? "something";
+      const choice = params.options.find(({ kind }) => kind === wanted);
+      return { outcome: choice ? { outcome: "selected", optionId: choice.optionId } : { outcome: "cancelled" } };
     },
     onNotice: (method, params) => {
       if (method !== "session/update" || params.sessionId !== id || !running) return;
@@ -39,11 +43,13 @@ export async function start({ folder, session, onSession, onAnswer, onIdle, onEx
     const text = said.trim();
     said = "";
     between.done();
-    if (text) onAnswer(text);
+    // A no from us ends its turn, often without a word.
+    if (text || refused) onAnswer(text || `Antigravity stopped: it may only do this after somebody allows it on your computer: ${refused}`);
+    refused = "";
   };
   try {
-    await program.call("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "gru", title: "Gru", version: "0.1.0" } });
-    const where = { cwd: folder, mcpServers: [] };
+    await program.call("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "gru", title: "Gru", version: "0.2.0" } });
+    const where = { cwd: folder, mcpServers: bodies ? [{ type: "http", name: BODIES, url: bodies.url, headers: [{ name: "Authorization", value: `Bearer ${bodies.key}` }] }] : [] };
     let opened = session && await program.call("session/resume", { ...where, sessionId: session }).catch(() => null);
     if (opened) id = session;
     else {

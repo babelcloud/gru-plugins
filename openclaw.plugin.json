@@ -3,6 +3,8 @@
   "name": "Gru",
   "description": "Chat with OpenClaw in the Gru App.",
   "channels": ["gru"],
+  "contracts": { "tools": ["gru_body_functions", "gru_body_call"] },
+  "toolMetadata": { "gru_body_functions": { "loading": "always" }, "gru_body_call": { "loading": "always" } },
   "configSchema": { "type": "object", "additionalProperties": false, "properties": {} },
   "channelConfigs": {
     "gru": {

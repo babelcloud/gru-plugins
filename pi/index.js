@@ -2,6 +2,7 @@
 // It is there while Pi runs: in the terminal, or without one with `pi --mode rpc`.
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { BODY_TOOLS } from "../body-tools.js";
 import { connectGru } from "../gru.js";
 
 const TYPING_MS = 8_000;
@@ -27,6 +28,15 @@ export default function (pi) {
     });
   }
 
+  for (const { run, ...tool } of BODY_TOOLS) {
+    pi.registerTool({
+      ...tool,
+      async execute(_id, params) {
+        if (!gru) throw new Error("Gru is not connected");
+        return { content: await run(gru, params), details: {} };
+      },
+    });
+  }
   pi.registerCommand("gru", {
     description: "Connect to the Gru App: /gru <connection code>",
     handler: async (args, ctx) => {

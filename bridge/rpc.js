@@ -1,18 +1,43 @@
-// A program of this computer that talks JSON-RPC over its own input and output, one message on a line.
+// A program of this computer that talks JSON over its own input and output, one message on a line.
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
-/** `onRequest` gives the result for what the program asks us. `onExit` comes once, also when it could not start. */
-export function startProgram({ command, args, cwd, onNotice, onRequest, onExit }) {
-  const child = spawn(command, args, { cwd, stdio: ["pipe", "pipe", "ignore"] });
-  const asked = new Map();
-  let last = 0, hasExited = false;
-  const write = (message) => { if (child.stdin.writable) child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n"); };
-
+/** `onExit` comes once, also when it could not start. */
+export function startLines({ command, args, cwd, env = process.env, onMessage, onExit }) {
+  const child = spawn(command, args, { cwd, env, stdio: ["pipe", "pipe", "ignore"] });
+  let hasExited = false;
   createInterface({ input: child.stdout }).on("line", (line) => {
     let message;
     try { message = JSON.parse(line); } catch { return; }
-    const { id, method, params, result, error } = message;
+    onMessage(message);
+  });
+  const ended = () => {
+    if (hasExited) return;
+    hasExited = true;
+    onExit();
+  };
+  child.on("error", ended);
+  child.on("exit", ended);
+  child.stdin.on("error", () => {});
+  return {
+    write: (message) => { if (child.stdin.writable) child.stdin.write(JSON.stringify(message) + "\n"); },
+    hasExited: () => hasExited,
+    stop: () => child.kill(),
+  };
+}
+
+/** The same with JSON-RPC. `onRequest` gives the result for what the program asks us. */
+export function startProgram({ onNotice, onRequest, onExit, ...program }) {
+  const asked = new Map();
+  let last = 0;
+  const child = startLines({ ...program, onMessage: receive, onExit: () => {
+    for (const { reject } of asked.values()) reject(new Ended());
+    asked.clear();
+    onExit();
+  } });
+  const write = (message) => child.write({ jsonrpc: "2.0", ...message });
+
+  function receive({ id, method, params, result, error }) {
     if (method && id !== undefined) {
       const answer = onRequest(method, params);
       write(answer ? { id, result: answer } : { id, error: { code: -32601, message: "not supported" } });
@@ -23,30 +48,20 @@ export function startProgram({ command, args, cwd, onNotice, onRequest, onExit }
       if (error) reject(Object.assign(new Error(error.message), { code: error.code }));
       else resolve(result);
     }
-  });
-  const ended = () => {
-    if (hasExited) return;
-    hasExited = true;
-    for (const { reject } of asked.values()) reject(new Ended());
-    asked.clear();
-    onExit();
-  };
-  child.on("error", ended);
-  child.on("exit", ended);
-  child.stdin.on("error", () => {});
+  }
 
   return {
     call: (method, params) => new Promise((resolve, reject) => {
-      if (hasExited) return reject(new Ended());
+      if (child.hasExited()) return reject(new Ended());
       asked.set(++last, { resolve, reject });
       write({ id: last, method, params });
     }),
     tell: (method, params) => write({ method, params }),
-    stop: () => child.kill(),
+    stop: child.stop,
   };
 }
 
-/** What both agents are told about where they are. */
+/** What the agents are told about where they are. */
 export const ABOUT = "Your owner is writing to you from the Gru App, usually on a phone. What you say goes to that chat by itself: never use a tool or a connector to send it. They see only what you say, not your steps, files or screen. Files stay on this computer, and a path means nothing to them. To give them a file, put a line with only `gru-file: /full/path/of/the/file` in your final answer: in the chat it becomes the file itself, up to 200 MB. Nobody can approve anything while you work: when something is not permitted, say so instead of trying to get around it.";
 
 /** `onExit` tells of it. */

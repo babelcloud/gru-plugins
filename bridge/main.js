@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Codex and Antigravity have no plugin that could wait for messages, so this program does, beside them.
+// Codex, Antigravity and Claude Code have no plugin that could wait for messages without an open window, so this program
+// does, beside them.
 //   gru-bridge codex <code>      connect, and stay connected in the background
 //   gru-bridge codex             the same with the key from before, for example for another folder
 //   gru-bridge run codex         in this window instead
@@ -10,12 +11,13 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { connectGru, credentials } from "../gru.js";
 import * as antigravity from "./antigravity.js";
+import * as claude from "./claude.js";
 import * as codex from "./codex.js";
 import { sendFiles, splitFiles } from "./files.js";
 import { ABOUT, Ended, ForOwner } from "./rpc.js";
 import { addService, hasServices, removeService } from "./service.js";
 
-const KINDS = { codex, antigravity };
+const KINDS = { codex, antigravity, claude };
 const HOME = process.env.GRU_HOME || join(homedir(), ".gru");
 const TYPING_MS = 8_000;
 
@@ -63,6 +65,8 @@ async function connect(kind, code) {
 async function run(kind) {
   const { name, start } = KINDS[kind];
   let state = await readState(kind);
+  /** It was started before it had a body, so without the tools for one. */
+  let isBehind = false;
   let agent = null, typing = null, said = Promise.resolve();
   const log = (text) => console.log(`${new Date().toISOString()} ${text}`);
   const idle = () => { clearInterval(typing); typing = null; };
@@ -80,23 +84,35 @@ async function run(kind) {
 
   /** Started with the first message, and again with the next one if it ended. */
   function ready() {
+    if (agent && isBehind && !typing) {
+      const old = agent;
+      agent = null;
+      void old.then((there) => there.stop(), () => {});
+    }
     if (agent) return agent;
-    const mine = agent = start({
-      folder: state.folder, session: state.session, onIdle: idle,
+    isBehind = false;
+    const mine = agent = (state.bodies ? gru.bodyServer() : Promise.resolve(null)).then((bodies) => start({
+      folder: state.folder, session: state.session, bodies, onIdle: idle,
       onSession: (session) => void saveState(kind, state = { ...state, session, told: TOLD }),
       onAnswer: say,
       onExit: () => {
-        if (agent === mine) agent = null;
+        if (agent !== mine) return;
+        agent = null;
         if (typing) say(`${name} stopped before it was done. Write again to go on.`);
         idle();
       },
-    });
+    }));
     mine.catch(() => { if (agent === mine) agent = null; });
     return mine;
   }
 
   const gru = connectGru({
     file: keyFile(kind), log, onState: (isConnected) => log(isConnected ? "connected" : "not connected"),
+    onBodies: () => {
+      if (state.bodies) return;
+      isBehind = true;
+      void saveState(kind, state = { ...state, bodies: true });
+    },
     onMessage: async (text) => {
       try {
         const there = await ready();
@@ -119,7 +135,7 @@ const [first, second] = process.argv.slice(2);
 const isCommand = first === "run" || first === "stop";
 const kind = isCommand ? second : first;
 if (!Object.hasOwn(KINDS, kind ?? "")) {
-  console.error("gru-bridge codex <code> | gru-bridge antigravity <code> | gru-bridge run <agent> | gru-bridge stop <agent>");
+  console.error("gru-bridge codex <code> | gru-bridge antigravity <code> | gru-bridge claude <code> | gru-bridge run <agent> | gru-bridge stop <agent>");
   process.exit(2);
 }
 try {

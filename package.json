@@ -1,7 +1,7 @@
 {
   "name": "gru-plugins",
-  "version": "0.1.0",
-  "description": "Chat with your OpenClaw, Hermes, Pi, Codex or Antigravity in the Gru App.",
+  "version": "0.2.0",
+  "description": "Chat with your OpenClaw, Hermes, Pi, Claude Code, Codex or Antigravity in the Gru App.",
   "private": true,
   "type": "module",
   "license": "MIT",

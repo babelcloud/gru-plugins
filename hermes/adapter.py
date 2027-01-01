@@ -1,10 +1,12 @@
 """Hermes in the Gru App. It calls Gru (custom/README.md), so no port is opened here."""
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
 import os
+import tempfile
 import uuid
 from collections import OrderedDict
 from pathlib import Path
@@ -26,6 +28,8 @@ RETRY_MAX_S = 30
 # Once Gru has refused the key, only its owner can change that.
 REFUSED_S = 300
 MAX_SEEN = 1000
+# A body can take its time: somebody speaks, a door locks.
+BODY_S = 120
 
 
 class CodeRefused(Exception):
@@ -159,6 +163,64 @@ class GruAdapter(BasePlatformAdapter):
         return {"name": "Gru", "type": "dm"}
 
 
+async def _bodies(method: str, params: dict) -> dict:
+    """One call to the server of tools for its bodies (MCP)."""
+    kept = _kept()
+    if not kept:
+        raise RuntimeError("Gru is not connected")
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=BODY_S)) as http:
+        url = kept["url"].replace("ws", "http", 1).replace("/ws/agent", "/api/app/agent/mcp")
+        async with http.post(url, headers={"Authorization": f"Bearer {kept['key']}"}, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}) as answer:
+            data = await answer.json()
+            if "result" not in data:
+                error = data.get("error")
+                raise RuntimeError(error["message"] if isinstance(error, dict) else f"Gru answered {answer.status}")
+            return data["result"]
+
+
+async def _body_functions(args: dict, **_) -> str:
+    try:
+        tools = (await _bodies("tools/list", {}))["tools"]
+    except Exception as e:
+        return json.dumps({"error": str(e)})
+    name = args.get("name")
+    if name:
+        return json.dumps(next((tool for tool in tools if tool["name"] == name), {"error": f"There is no {name}"}))
+    return "\n".join(f"{tool['name']}: {tool['description'].split('. ')[0]}" for tool in tools)
+
+
+async def _body_call(args: dict, **_) -> str:
+    try:
+        result = await _bodies("tools/call", {"name": args["name"], "arguments": args.get("arguments") or {}})
+    except Exception as e:
+        return json.dumps({"error": str(e)})
+    parts = []
+    for part in result["content"]:
+        if part["type"] == "image":
+            # A tool here answers in words.
+            with tempfile.NamedTemporaryFile(prefix="gru-", suffix="." + part["mimeType"].split("/")[-1], delete=False) as file:
+                file.write(base64.b64decode(part["data"]))
+            parts.append(f"The picture is in {file.name}")
+        elif part["type"] == "text":
+            parts.append(part["text"])
+    text = "\n".join(parts)
+    return json.dumps({"error": text}) if result.get("isError") else text
+
+
+BODY_TOOLS = [
+    (_body_functions, {
+        "name": "gru_body_functions",
+        "description": "What you can do with the bodies your owner gave you in the Gru App: devices with a camera, microphone, speaker, screen, lock and so on. Without a name it lists the functions; with one it says how to call it.",
+        "parameters": {"type": "object", "properties": {"name": {"type": "string"}}},
+    }),
+    (_body_call, {
+        "name": "gru_body_call",
+        "description": "Call one of the functions that gru_body_functions lists, for example list_bodies, look, say or show.",
+        "parameters": {"type": "object", "properties": {"name": {"type": "string"}, "arguments": {"type": "object"}}, "required": ["name"]},
+    }),
+]
+
+
 def _configured(config=None) -> bool:
     return bool(extra_or_secret(getattr(config, "extra", None) or {}, "code", "GRU_CODE") or _kept())
 
@@ -170,6 +232,8 @@ def _from_env() -> dict | None:
 
 
 def register(ctx) -> None:
+    for handler, schema in BODY_TOOLS:
+        ctx.register_tool(name=schema["name"], toolset="gru", schema=schema, handler=handler, is_async=True, check_fn=lambda: _kept() is not None, emoji="🦾")
     ctx.register_platform(
         name="gru", label="Gru", adapter_factory=GruAdapter,
         check_fn=lambda: True, validate_config=_configured, is_connected=_configured,

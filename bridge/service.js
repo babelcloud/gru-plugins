@@ -15,7 +15,7 @@ const label = (kind) => `ai.gru.bridge.${kind}`;
 const macFile = (kind) => join(homedir(), "Library", "LaunchAgents", `${label(kind)}.plist`);
 const linuxFile = (kind) => join(homedir(), ".config", "systemd", "user", `${label(kind)}.service`);
 /** The agent finds its tools as in the owner's terminal. */
-const env = () => Object.entries(process.env).filter(([name]) => ["PATH", "CODEX_HOME"].includes(name) || name.startsWith("GRU_"));
+const env = () => Object.entries(process.env).filter(([name]) => ["PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR"].includes(name) || name.startsWith("GRU_"));
 const xml = (text) => text.replace(/[&<>]/g, (sign) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[sign]);
 const unit = (text) => `"${text.replace(/["\\]/g, "\\$&").replace(/%/g, "%%")}"`;
 

@@ -10,6 +10,8 @@ const RETRY_MAX_MS = 30_000;
 /** Once Gru has refused the key, only its owner can change that. */
 const REFUSED_MS = 5 * 60_000;
 const MAX_SEEN = 1000;
+/** A body can take its time: somebody speaks, a door locks. */
+const BODY_MS = 120_000;
 
 class CodeRefused extends Error {}
 
@@ -32,11 +34,17 @@ export async function credentials(code, file) {
   return fresh;
 }
 
+async function bodyServer(file) {
+  const { url, key } = await credentials(undefined, file);
+  return { url: new URL("/api/app/agent/mcp", url.replace(/^ws/, "http")).href, key };
+}
+
 /**
  * Stays connected until `close`. `onMessage(text, id)` gets each message once; when it is done, Gru counts the message
- * as received. Until then Gru sends it again after every break.
+ * as received. Until then Gru sends it again after every break. `onBodies`: the owner has given it a body, now or
+ * before. What happens there comes as a message too.
  */
-export function connectGru({ code, file, onMessage, onState = () => {}, log = () => {} }) {
+export function connectGru({ code, file, onMessage, onBodies = () => {}, onState = () => {}, log = () => {} }) {
   const seen = new Set();
   /** Answers Gru has not confirmed. They go out again after a break, and Gru takes each once. */
   const answers = new Map();
@@ -99,6 +107,7 @@ export function connectGru({ code, file, onMessage, onState = () => {}, log = ()
   function receive(frame) {
     if (frame.type === "reply-ack") answers.delete(frame.id);
     else if (frame.type === "error") { log(`Gru: answer not taken (${frame.error})`); answers.delete(frame.id); }
+    if (frame.type === "body") onBodies();
     if (frame.type !== "message") return;
     const id = frame.deliveryId;
     queue = queue.then(async () => {
@@ -132,6 +141,19 @@ export function connectGru({ code, file, onMessage, onState = () => {}, log = ()
         if (closed || tries === 12 || (answer && answer.status < 500)) throw new Error(answer ? `Gru answered ${answer.status}` : "Gru could not be reached");
         await new Promise((done) => setTimeout(done, pause));
       }
+    },
+    /** Where its bodies are: a server of tools (MCP), and the key for it. */
+    bodyServer: () => bodyServer(file),
+    /** One call to it. */
+    async bodies(method, params = {}) {
+      const { url, key } = await bodyServer(file);
+      const answer = await fetch(url, {
+        method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(BODY_MS),
+      });
+      const { result, error } = await answer.json().catch(() => ({}));
+      if (!result) throw new Error(error?.message ?? `Gru answered ${answer.status}`);
+      return result;
     },
     typing: () => send({ type: "typing" }),
     close() {

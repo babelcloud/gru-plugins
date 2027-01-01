@@ -18,7 +18,7 @@ const until = async (is) => { for (let i = 0; i < 800; i++) { const found = is()
 const START = `#!/usr/bin/env node
 const out = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
 const on = {}; let heard = [], n = 0;
-require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => { const m = JSON.parse(line); if (m.method && m.id) on[m.method](m.params, (result) => out({ id: m.id, result }), (error) => out({ id: m.id, error })); });
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => { const m = JSON.parse(line); if (m.method && m.id) on[m.method](m.params, (result) => out({ id: m.id, result }), (error) => out({ id: m.id, error })); else if (m.id) on.reply(m); });
 `;
 const CODEX = START + `
 const note = (method, params) => out({ method, params: { threadId: "t1", ...params } });
@@ -47,12 +47,39 @@ on["session/set_mode"] = (p, ok) => { heard.push(p.modeId); ok({}); };
 on["session/prompt"] = (p, ok) => {
   const text = p.prompt.at(-1).text;
   if (text === "die") process.exit(1);
+  if (text.startsWith("ask ")) {
+    on.reply = ({ result }) => { if (result.outcome.optionId === "yes") say({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "looked" } }); ok({ stopReason: "end_turn" }); };
+    return out({ id: 900, method: "session/request_permission", params: { sessionId: "s1", toolCall: { title: "MCP Tool look", rawInput: { ServerName: text.slice(4) } }, options: [{ optionId: "yes", kind: "allow_once" }, { optionId: "no", kind: "reject_once" }] } });
+  }
   heard.push(p.prompt.length + text);
   say({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "looking" } });
   say({ sessionUpdate: "tool_call" });
   say({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: heard.join("+") } });
   heard = []; ok({ stopReason: "end_turn" });
 };
+`;
+
+const CLAUDE = `#!/usr/bin/env node
+if (process.argv[2] === "auth") { console.log(JSON.stringify({ loggedIn: true })); process.exit(); }
+const out = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+const at = process.argv.indexOf("--resume"), session = at < 0 ? "c1" : process.argv[at + 1];
+if (session === "gone") process.exit(1);
+let heard = at < 0 ? [] : ["resumed " + session], isBusy = false;
+if (process.argv.includes("--mcp-config")) heard.push("bodies with " + process.env.GRU_BODIES_KEY);
+if (process.env.ANTHROPIC_BASE_URL) heard.push("gateway");
+const says = (content, more) => out({ type: "assistant", message: { content }, ...more });
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const text = JSON.parse(line).message.content;
+  if (text === "die") process.exit(1);
+  out({ type: "system", subtype: "init", session_id: session });
+  out({ type: "user", isReplay: true, message: { content: text } });
+  if (text === "limit") { says([{ type: "text", text: "secret" }], { error: "rate_limit" }); return out({ type: "result", is_error: true }); }
+  heard.push(text);
+  if (isBusy) return;
+  isBusy = true;
+  says([{ type: "text", text: "looking" }]); says([{ type: "tool_use" }]); says([{ type: "text", text: "a helper" }], { parent_tool_use_id: "x" });
+  setTimeout(() => { says([{ type: "text", text: heard.join("+") }]); out({ type: "result", is_error: false }); heard = []; isBusy = false; }, 300);
+});
 `;
 
 async function setUp(kind, program) {
@@ -74,13 +101,14 @@ async function setUp(kind, program) {
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
   await writeFile(join(home, `${kind}-key.json`), JSON.stringify({ url: `ws://127.0.0.1:${server.address().port}`, key: "grx_test" }));
   await writeFile(join(home, `${kind}.json`), JSON.stringify({ folder: home }));
-  const env = { ...process.env, GRU_HOME: home, GRU_CODEX: agent, GRU_AGY: agent };
+  const env = { ...process.env, GRU_HOME: home, GRU_CODEX: agent, GRU_AGY: agent, GRU_CLAUDE: agent, ANTHROPIC_BASE_URL: "http://127.0.0.1:1" };
   let child = null;
   const begin = () => { socket = null; child = spawn(process.execPath, [MAIN, "run", kind], { env, stdio: "inherit" }); return until(() => socket); };
   const end = () => new Promise((done) => { child.on("exit", done); child.kill(); });
   await begin();
   return {
     write: (text) => socket.send(JSON.stringify({ type: "message", deliveryId: String(++n), text })),
+    giveBody: () => socket.send(JSON.stringify({ type: "body" })),
     home, uploads, attachments: (count) => sent[count - 1],
     answer: (count) => until(() => replies.length >= count && replies[count - 1]),
     state: async () => JSON.parse(await readFile(join(home, `${kind}.json`), "utf8")),
@@ -129,9 +157,34 @@ test("Antigravity: says where it is once, sends what it said last, and goes on a
   await agy.again();
   agy.write("three");
   assert.equal(await agy.answer(3), "resumed+1three");
+  agy.write("ask gru_bodies");
+  assert.equal(await agy.answer(4), "looked");
+  agy.write("ask other");
+  assert.match(await agy.answer(5), /only do this after .*MCP Tool look/);
   agy.write("die");
-  assert.match(await agy.answer(4), /stopped|could not/);
+  assert.match(await agy.answer(6), /stopped|could not/);
   await agy.close();
+});
+
+test("Claude Code: one conversation as its owner's own, a message during the work, bodies given later, a new one when the old is gone", async () => {
+  const claude = await setUp("claude", CLAUDE);
+  claude.write("one");
+  claude.write("two");
+  assert.equal(await claude.answer(1), "looking");
+  assert.equal(await claude.answer(2), "one+two");
+  assert.equal((await claude.state()).session, "c1");
+  claude.write("limit");
+  assert.match(await claude.answer(3), /limit of your plan/);
+  claude.giveBody();
+  claude.write("three");
+  assert.equal(await claude.answer(4), "resumed c1+bodies with grx_test+three");
+  claude.write("die");
+  assert.match(await claude.answer(5), /stopped|could not/);
+  await writeFile(join(claude.home, "claude.json"), JSON.stringify({ folder: claude.home, session: "gone", told: (await claude.state()).told }));
+  await claude.again();
+  claude.write("four");
+  assert.equal(await claude.answer(6), "four");
+  await claude.close();
 });
 
 test("What it says during long work comes soon, then once a minute; what answers the owner comes at once", ({ mock }) => {

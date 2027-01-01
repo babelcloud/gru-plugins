@@ -9,13 +9,14 @@ const SIGNED_OUT = "Codex is not signed in on your computer. Run `codex login` t
 
 export const name = "Codex";
 
-/** `session`: the conversation to go on with. `onSession` gets the one in use, `onAnswer` each text for the owner, `onIdle` the end of the work. */
-export async function start({ folder, session, onSession, onAnswer, onIdle, onExit }) {
+/** `session`: the conversation to go on with. `bodies`: the server with the tools for its bodies, or null. `onSession` gets the one in use, `onAnswer` each text for the owner, `onIdle` the end of the work. */
+export async function start({ folder, session, bodies, onSession, onAnswer, onIdle, onExit }) {
   /** The work in progress. Its end can come in the same breath as the answer that it began. */
   let turn = null, ended = null;
   const between = progress(onAnswer);
   const program = startProgram({
-    command: process.env.GRU_CODEX || (existsSync(IN_CHATGPT) ? IN_CHATGPT : "codex"), args: ["app-server"], cwd: folder, onExit: () => { between.done(); onExit(); },
+    command: process.env.GRU_CODEX || (existsSync(IN_CHATGPT) ? IN_CHATGPT : "codex"), args: ["app-server"], cwd: folder,
+    env: { ...process.env, ...(bodies ? { GRU_BODIES_KEY: bodies.key } : {}) }, onExit: () => { between.done(); onExit(); },
     // Approvals are off, so nothing should be asked. Whatever is, gets a no.
     onRequest: (method) => (method.endsWith("/requestApproval") && method !== "item/permissions/requestApproval" ? { decision: "decline" } : null),
     onNotice: (method, params) => {
@@ -38,13 +39,16 @@ export async function start({ folder, session, onSession, onAnswer, onIdle, onEx
   });
   let thread = null;
   try {
-    await program.call("initialize", { clientInfo: { name: "gru", title: "Gru", version: "0.1.0" } });
+    await program.call("initialize", { clientInfo: { name: "gru", title: "Gru", version: "0.2.0" } });
     program.tell("initialized");
     const { account, requiresOpenaiAuth } = await program.call("account/read", {});
     if (!account && requiresOpenaiAuth) throw new ForOwner(SIGNED_OUT);
     const { config } = await program.call("config/read", { cwd: folder });
     // The owner's own choice of what it may touch, else this folder.
-    const setup = { cwd: folder, approvalPolicy: "never", developerInstructions: ABOUT, ...(config?.sandbox_mode ? {} : { sandbox: "workspace-write" }) };
+    const setup = { cwd: folder, approvalPolicy: "never", developerInstructions: ABOUT, ...(config?.sandbox_mode ? {} : { sandbox: "workspace-write" }), ...(bodies ? { config: { mcp_servers: { gru_bodies: {
+      // The owner gave it the bodies, and nobody could approve each use.
+      url: bodies.url, bearer_token_env_var: "GRU_BODIES_KEY", default_tools_approval_mode: "approve",
+    } } } } : {}) };
     const opened = (session && await program.call("thread/resume", { ...setup, threadId: session }).catch(() => null)) || await program.call("thread/start", setup);
     thread = opened.thread.id;
   } catch (error) {

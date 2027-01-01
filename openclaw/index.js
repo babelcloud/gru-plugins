@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createChannelPluginBase, createChatChannelPlugin, defineChannelPluginEntry } from "openclaw/plugin-sdk/channel-core";
 import { dispatchInboundDirectDm } from "openclaw/plugin-sdk/channel-inbound";
+import { BODY_TOOLS } from "../body-tools.js";
 import { connectGru } from "../gru.js";
 
 const ID = "gru", OWNER = "owner";
@@ -65,4 +66,17 @@ const plugin = createChatChannelPlugin({
   },
 });
 
-export default defineChannelPluginEntry({ id: ID, name: "Gru", description: "Chat with OpenClaw in the Gru App.", plugin });
+export default defineChannelPluginEntry({
+  id: ID, name: "Gru", description: "Chat with OpenClaw in the Gru App.", plugin,
+  registerFull(api) {
+    for (const { run, ...tool } of BODY_TOOLS) {
+      api.registerTool({
+        ...tool,
+        async execute(_id, params) {
+          if (!gru) throw new Error("Gru is not connected");
+          return { content: await run(gru, params), details: {} };
+        },
+      }, { name: tool.name });
+    }
+  },
+});
