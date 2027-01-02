@@ -75,20 +75,27 @@ export async function start({ folder, session, bodies, onSession, onAnswer, onId
       },
     });
     program.write({ type: "control_request", request_id: "hello", request: { subtype: "initialize", hooks: {
-      PermissionDenied: [{ hookCallbackIds: ["denied"], timeout: WAIT_S }], PreToolUse: [{ hookCallbackIds: ["before"] }],
+      PermissionDenied: [{ hookCallbackIds: ["denied"], timeout: WAIT_S }], PreToolUse: [{ hookCallbackIds: ["before"] }], PostToolBatch: [{ hookCallbackIds: ["after"] }],
     } } });
   }
   /** What the owner allowed after it was refused, until it is tried again. */
   const allowed = new Set();
+  /** It only hears of a refusal by its own check, so it would say that its owner was never asked. */
+  let isRefused = false;
   async function permission({ subtype, tool_name, input, decision_reason }) {
     if (subtype === "can_use_tool") {
       return await onAsk({ ...asAsk(tool_name, input), reason: decision_reason }) ? { behavior: "allow", updatedInput: input } : { behavior: "deny", message: "Your owner did not allow it." };
     }
     if (subtype !== "hook_callback") return null;
     const { hook_event_name: event, tool_input } = input, step = JSON.stringify([input.tool_name, withoutNote(tool_input)]);
-    if (event === "PermissionDenied" && await onAsk(asAsk(input.tool_name, tool_input))) {
+    if (event === "PermissionDenied") {
+      if (!await onAsk(asAsk(input.tool_name, tool_input))) { isRefused = true; return {}; }
       allowed.add(step);
       return { hookSpecificOutput: { hookEventName: event, retry: true } };
+    }
+    if (event === "PostToolBatch" && isRefused) {
+      isRefused = false;
+      return { hookSpecificOutput: { hookEventName: event, additionalContext: "Your owner was asked about the refused step in the Gru App and did not allow it, or did not answer in time. Do not say that they were not asked." } };
     }
     // Once, and only exactly this.
     if (event === "PreToolUse" && allowed.delete(step)) return { hookSpecificOutput: { hookEventName: event, permissionDecision: "allow", permissionDecisionReason: "Its owner allowed it" } };
