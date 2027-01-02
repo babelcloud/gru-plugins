@@ -11,6 +11,9 @@ const MAIN = fileURLToPath(new URL("./main.js", import.meta.url));
 const isMac = platform() === "darwin";
 export const hasServices = isMac || platform() === "linux";
 
+/** This program runs as one, so it is started again when it ends. */
+export const isService = Boolean(process.env.XPC_SERVICE_NAME?.startsWith("ai.gru.bridge.") || process.env.GRU_SERVICE);
+
 const label = (kind) => `ai.gru.bridge.${kind}`;
 const macFile = (kind) => join(homedir(), "Library", "LaunchAgents", `${label(kind)}.plist`);
 const linuxFile = (kind) => join(homedir(), ".config", "systemd", "user", `${label(kind)}.service`);
@@ -46,6 +49,7 @@ Description=Gru: ${kind}
 [Service]
 ExecStart=${[process.execPath, MAIN, "run", kind].map(unit).join(" ")}
 ${env().map(([name, value]) => `Environment=${unit(`${name}=${value}`)}`).join("\n")}
+Environment=GRU_SERVICE=1
 StandardOutput=append:${log}
 StandardError=append:${log}
 Restart=always

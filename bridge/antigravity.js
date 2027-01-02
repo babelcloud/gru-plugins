@@ -50,7 +50,7 @@ export async function start({ folder, session, bodies, onSession, onAnswer, onId
     refused = "";
   };
   try {
-    await program.call("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "gru", title: "Gru", version: "0.3.0" } });
+    await program.call("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "gru", title: "Gru", version: "0.4.0" } });
     const where = { cwd: folder, mcpServers: bodies ? [{ type: "http", name: BODIES, url: bodies.url, headers: [{ name: "Authorization", value: `Bearer ${bodies.key}` }] }] : [] };
     let opened = session && await program.call("session/resume", { ...where, sessionId: session }).catch(() => null);
     if (opened) id = session;

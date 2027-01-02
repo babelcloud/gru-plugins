@@ -1,5 +1,6 @@
 // The bodies the owner gave the agent, as two tools, for agents that have no other way to a server of tools.
 // What a body can do is Gru's to say, so a new one needs no new plugin.
+import { sendFiles } from "./bridge/files.js";
 const LIMIT = 30_000;
 
 export const BODY_TOOLS = [
@@ -28,5 +29,19 @@ export const BODY_TOOLS = [
     },
   },
 ];
+
+/** For an agent without a way of its own to answer with a file. */
+export const FILE_TOOL = {
+  name: "gru_send_file",
+  label: "Send a file to Gru",
+  description: "Send a file of this computer to your owner in the Gru App, up to 200 MB. They can't see the files here, so a path in an answer means nothing to them.",
+  parameters: { type: "object", properties: { path: { type: "string", description: "Full path of the file" } }, required: ["path"] },
+  async run(gru, { path }) {
+    const { text, attachments } = await sendFiles({ text: "", paths: [path] }, gru.upload);
+    if (!attachments.length) throw new Error(text);
+    gru.reply("", attachments);
+    return [words("It is in the chat.")];
+  },
+};
 
 const words = (text) => ({ type: "text", text: text.length <= LIMIT ? text : `${text.slice(0, LIMIT)}\n[The rest is cut.]` });

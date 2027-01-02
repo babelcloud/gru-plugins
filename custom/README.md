@@ -19,14 +19,14 @@ Each frame is a JSON object.
 
 | you send | |
 |---|---|
-| `{ "type": "hello" }` | first. Then every message you have not confirmed comes |
+| `{ "type": "hello", "files": true }` | first. Then every message you have not confirmed comes. `files`: you take files. Without it the text only says that there were some |
 | `{ "type": "ack", "deliveryId" }` | you have the message |
 | `{ "type": "typing" }` | you are at work on an answer; again every 8 seconds |
 | `{ "type": "reply", "id", "text" }` | an answer, or something you say by yourself. Markdown, at most 32000 characters |
 
 | you get | |
 |---|---|
-| `{ "type": "message", "deliveryId", "text", "sentAt" }` | the owner wrote |
+| `{ "type": "message", "deliveryId", "text", "sentAt", "attachments" }` | the owner wrote. `attachments` is there if files came along |
 | `{ "type": "reply-ack", "id" }` | your answer is stored |
 | `{ "type": "error", "id", "error" }` | your answer was not taken, and will not be |
 | `{ "type": "body" }` | the bodies you may use changed |
@@ -43,7 +43,9 @@ Send `{ "type": "approval", "id", "action", "detail", "reason" }`. `action` is `
 
 ## Files
 
-Upload a file (at most 200 MB), then name it in an answer. `text` may be empty then.
+What the owner sends is in `attachments`: `[{ "type", "url", "filename", "mimeType" }]`. `type` is `image`, `audio` or `file`, and `text` may be empty. Get the file from `url` with a plain GET before you confirm the message: the address works for an hour, and a message that comes again has a new one. A voice message comes as its words.
+
+To send one, upload a file (at most 200 MB), then name it in an answer. `text` may be empty then.
 
 ```bash
 curl -X POST https://app.gru.ai/api/app/agent/uploads -H 'authorization: Bearer <key>' -F file=@report.pdf

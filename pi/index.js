@@ -2,15 +2,17 @@
 // It is there while Pi runs: in the terminal, or without one with `pi --mode rpc`.
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { BODY_TOOLS } from "../body-tools.js";
+import { BODY_TOOLS, FILE_TOOL } from "../body-tools.js";
 import { connectGru } from "../gru.js";
+import { runs, watchVersions } from "../update.js";
 
 const TYPING_MS = 8_000;
+const PACKAGE = "git:github.com/babelcloud/gru-plugins";
 const file = () => join(process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"), "gru.json");
 const textOf = ({ content }) => (typeof content === "string" ? content : content.filter((part) => part.type === "text").map((part) => part.text).join(""));
 
 export default function (pi) {
-  let gru = null, typing = null, isFromGru = false;
+  let gru = null, typing = null, isFromGru = false, stopWatching = () => {}, updated = null;
   /** What came from Gru and Pi has not begun to answer. */
   const waiting = [];
 
@@ -28,7 +30,7 @@ export default function (pi) {
     });
   }
 
-  for (const { run, ...tool } of BODY_TOOLS) {
+  for (const { run, ...tool } of [...BODY_TOOLS, FILE_TOOL]) {
     pi.registerTool({
       ...tool,
       async execute(_id, params) {
@@ -45,8 +47,17 @@ export default function (pi) {
       connect(ctx, code);
     },
   });
-  pi.on("session_start", (_event, ctx) => connect(ctx, process.env.GRU_CODE));
-  pi.on("session_shutdown", () => { clearInterval(typing); gru?.close(); gru = null; });
+  pi.on("session_start", (_event, ctx) => {
+    connect(ctx, process.env.GRU_CODE);
+    stopWatching();
+    // Pi itself fetches it, and takes it when it starts the next time.
+    stopWatching = watchVersions(async (version) => {
+      if (version === updated) return;
+      await runs(process.execPath, [process.argv[1], "update", PACKAGE]);
+      updated = version;
+    });
+  });
+  pi.on("session_shutdown", () => { clearInterval(typing); stopWatching(); gru?.close(); gru = null; });
   pi.on("agent_end", () => clearInterval(typing));
   pi.on("message_end", ({ message }) => {
     if (message.role === "user") {

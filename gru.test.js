@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { WebSocketServer } from "ws";
 
@@ -12,6 +12,7 @@ test("trades the code once, takes each message once, and sends unconfirmed answe
   const frames = [], sockets = [];
   let trades = 0;
   const server = createServer((request, response) => {
+    if (request.url === "/files/1") return response.end("picture");
     trades++;
     response.end(JSON.stringify({ url: `ws://127.0.0.1:${server.address().port}/ws/agent`, key: "grx_test" }));
   });
@@ -31,6 +32,12 @@ test("trades the code once, takes each message once, and sends unconfirmed answe
   await until(() => frames.some((f) => f.type === "hello"));
   sockets[0].send(message);
   await until(() => frames.some((f) => f.type === "ack"));
+  // A name can't lead out of the folder.
+  sockets[0].send(JSON.stringify({ type: "message", deliveryId: "2", text: "", attachments: [{ url: `${process.env.GRU_URL}/files/1`, filename: "../../a\nb.png" }] }));
+  await until(() => frames.some((f) => f.deliveryId === "2"));
+  const path = join(dirname(file), "gru-files", "2-1", ".._.._a_b.png");
+  assert.equal(got.pop(), `[From Gru: your owner sent a file, saved as ${path}]`);
+  assert.equal(await readFile(path, "utf8"), "picture");
   const id = gru.reply("hello");
   await until(() => frames.some((f) => f.type === "reply"));
   sockets[0].close();

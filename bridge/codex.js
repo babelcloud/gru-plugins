@@ -58,7 +58,7 @@ export async function start({ folder, session, bodies, onSession, onAnswer, onId
   });
   let thread = null;
   try {
-    await program.call("initialize", { clientInfo: { name: "gru", title: "Gru", version: "0.3.0" } });
+    await program.call("initialize", { clientInfo: { name: "gru", title: "Gru", version: "0.4.0" } });
     program.tell("initialized");
     const { account, requiresOpenaiAuth } = await program.call("account/read", {});
     if (!account && requiresOpenaiAuth) throw new ForOwner(SIGNED_OUT);

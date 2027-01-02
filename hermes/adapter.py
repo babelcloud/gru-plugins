@@ -5,7 +5,9 @@ import base64
 import hashlib
 import json
 import logging
+import mimetypes
 import os
+import re
 import tempfile
 import uuid
 from collections import OrderedDict
@@ -28,6 +30,7 @@ RETRY_MAX_S = 30
 # Once Gru has refused the key, only its owner can change that.
 REFUSED_S = 300
 MAX_SEEN = 1000
+MAX_BYTES = 200 * 1024 * 1024
 # A body can take its time: somebody speaks, a door locks.
 BODY_S = 120
 
@@ -102,9 +105,9 @@ class GruAdapter(BasePlatformAdapter):
                     known = await self._credentials(http)
                     async with http.ws_connect(known["url"], headers={"Authorization": f"Bearer {known['key']}"}, heartbeat=HEARTBEAT_S) as ws:
                         self._ws, wait, pause = ws, 1, 1
-                        await ws.send_json({"type": "hello"})
-                        for answer_id, text in list(self._answers.items()):
-                            await ws.send_json({"type": "reply", "id": answer_id, "text": text})
+                        await ws.send_json({"type": "hello", "files": True})
+                        for answer in list(self._answers.values()):
+                            await ws.send_json(answer)
                         async for raw in ws:
                             if raw.type == aiohttp.WSMsgType.TEXT:
                                 await self._receive(json.loads(raw.data))
@@ -135,11 +138,40 @@ class GruAdapter(BasePlatformAdapter):
         delivery = frame["deliveryId"]
         if delivery not in self._seen:
             source = self.build_source(chat_id=OWNER, chat_name="Gru", chat_type="dm", user_id=OWNER, user_name=OWNER, message_id=str(delivery))
-            await self.handle_message(MessageEvent(text=frame["text"], message_type=MessageType.TEXT, source=source, message_id=str(delivery), raw_message=frame))
+            paths, types, lost = await self._files(frame)
+            kind = MessageType.TEXT if not paths else MessageType.PHOTO if all(t.startswith("image/") for t in types) else MessageType.DOCUMENT
+            text = "\n\n".join(part for part in [frame["text"], *lost] if part)
+            await self.handle_message(MessageEvent(text=text, message_type=kind, source=source, message_id=str(delivery), raw_message=frame, media_urls=paths, media_types=types))
             self._seen[delivery] = True
             while len(self._seen) > MAX_SEEN:
                 self._seen.popitem(last=False)
         await self._frame({"type": "ack", "deliveryId": delivery})
+
+    async def _files(self, frame: dict) -> tuple[list, list, list]:
+        """What the owner sent, saved beside the key: the paths, the types, and a note for each that did not come."""
+        paths, types, lost = [], [], []
+        for index, sent in enumerate(frame.get("attachments") or []):
+            name = re.sub(r"[\x00-\x1f\x7f/\\]", "_", sent["filename"])[-120:]
+            path = self._file.parent / "gru-files" / f"{frame['deliveryId']}-{index + 1}" / (name if name.strip(". ") else "file")
+            for pause in (1, 2, 4, 8, 16, None):
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_read=60)) as http, http.get(sent["url"]) as answer:
+                        answer.raise_for_status()
+                        with path.open("wb") as file:
+                            async for chunk in answer.content.iter_chunked(1 << 20):
+                                file.write(chunk)
+                    path.chmod(0o600)
+                    paths.append(str(path))
+                    types.append(sent["mimeType"])
+                    break
+                except Exception as e:
+                    if pause is None:
+                        logger.warning("[gru] file not taken: %s", type(e).__name__)
+                        lost.append(f"[From Gru: your owner sent {name}, but it could not be downloaded. Ask them to send it again.]")
+                    else:
+                        await asyncio.sleep(pause)
+        return paths, types, lost
 
     async def _frame(self, frame: dict) -> None:
         ws = self._ws
@@ -151,10 +183,42 @@ class GruAdapter(BasePlatformAdapter):
             logger.warning("[gru] send: %s", e)
 
     async def send(self, chat_id, content, reply_to=None, metadata=None) -> SendResult:
-        answer_id = uuid.uuid4().hex
-        self._answers[answer_id] = content
-        await self._frame({"type": "reply", "id": answer_id, "text": content})
-        return SendResult(success=True, message_id=answer_id)
+        return await self._reply(content)
+
+    async def _reply(self, text: str, attachments: list | None = None) -> SendResult:
+        answer = {"type": "reply", "id": uuid.uuid4().hex, "text": text, **({"attachments": attachments} if attachments else {})}
+        self._answers[answer["id"]] = answer
+        await self._frame(answer)
+        return SendResult(success=True, message_id=answer["id"])
+
+    async def _send_file(self, path: str, caption: str | None, name: str | None = None) -> SendResult:
+        known, name = _kept(), name or os.path.basename(path)
+        try:
+            if os.path.getsize(path) > MAX_BYTES:
+                return SendResult(success=False, error="it is larger than 200 MB")
+            with open(path, "rb") as file:
+                form = aiohttp.FormData()
+                form.add_field("file", file, filename=name, content_type=mimetypes.guess_type(name)[0] or "application/octet-stream")
+                url = known["url"].replace("ws", "http", 1).replace("/ws/agent", "/api/app/agent/uploads")
+                async with aiohttp.ClientSession() as http, http.post(url, headers={"Authorization": f"Bearer {known['key']}"}, data=form) as answer:
+                    answer.raise_for_status()
+                    upload = (await answer.json())["uploadId"]
+        except (OSError, aiohttp.ClientError) as e:
+            logger.warning("[gru] file not sent: %s", type(e).__name__)
+            return SendResult(success=False, error="the file could not be sent", retryable=True)
+        return await self._reply(caption or "", [{"uploadId": upload}])
+
+    async def send_image_file(self, chat_id, image_path, caption=None, reply_to=None, metadata=None, **_) -> SendResult:
+        return await self._send_file(image_path, caption)
+
+    async def send_video(self, chat_id, video_path, caption=None, reply_to=None, metadata=None, **_) -> SendResult:
+        return await self._send_file(video_path, caption)
+
+    async def send_voice(self, chat_id, audio_path, caption=None, reply_to=None, metadata=None, **_) -> SendResult:
+        return await self._send_file(audio_path, caption)
+
+    async def send_document(self, chat_id, file_path, caption=None, file_name=None, reply_to=None, metadata=None, **_) -> SendResult:
+        return await self._send_file(file_path, caption, file_name)
 
     async def send_typing(self, chat_id, metadata=None) -> None:
         await self._frame({"type": "typing"})
@@ -239,5 +303,5 @@ def register(ctx) -> None:
         check_fn=lambda: True, validate_config=_configured, is_connected=_configured,
         env_enablement_fn=_from_env, required_env=["GRU_CODE"],
         max_message_length=0, emoji="🦾",
-        platform_hint="You are chatting with your owner in the Gru App. It shows Markdown.",
+        platform_hint="You are chatting with your owner in the Gru App. It shows Markdown. They cannot see the files of this computer. To send them one, write MEDIA:/absolute/path/to/file in your answer: in the chat it becomes the file itself, up to 200 MB.",
     )

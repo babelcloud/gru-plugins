@@ -1,7 +1,10 @@
 // The agent's side of Gru's chat (custom/README.md). It calls Gru, so no port is opened here.
 import { createHash, randomUUID } from "node:crypto";
+import { createWriteStream } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import WebSocket from "ws";
 
 const SERVER = (process.env.GRU_URL || "https://app.gru.ai").replace(/\/+$/, "");
@@ -36,6 +39,21 @@ export async function credentials(code, file) {
   return fresh;
 }
 
+/** Saves a file of the owner's. Tries again for half a minute. */
+async function download(url, path) {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  for (let pause = 1000; ; pause *= 2) {
+    try {
+      const answer = await fetch(url);
+      if (!answer.ok) throw new Error(`Gru answered ${answer.status}`);
+      return await pipeline(Readable.fromWeb(answer.body), createWriteStream(path, { mode: 0o600 }));
+    } catch (error) {
+      if (pause > 16_000) throw error;
+      await new Promise((done) => setTimeout(done, pause));
+    }
+  }
+}
+
 async function bodyServer(file) {
   const { url, key } = await credentials(undefined, file);
   return { url: new URL("/api/app/agent/mcp", url.replace(/^ws/, "http")).href, key };
@@ -52,7 +70,21 @@ export function connectGru({ code, file, onMessage, onBodies = () => {}, onState
   const answers = new Map();
   /** Steps the owner was asked about, each with what to do with the answer. */
   const asked = new Map();
-  let ws = null, closed = false, wait = 1000, timer = null, queue = Promise.resolve();
+  let ws = null, closed = false, taking = 0, wait = 1000, timer = null, queue = Promise.resolve();
+
+  /** What the owner sent is saved beside the key, and the message says where. Every agent can open a file of its computer. */
+  async function withFiles({ text, attachments = [], deliveryId }) {
+    const notes = [];
+    for (const [index, { url, filename }] of attachments.entries()) {
+      const name = basename(String(filename).replace(/[\p{C}/\\]/gu, "_")).slice(-120) || "file";
+      const path = join(dirname(file), "gru-files", `${deliveryId}-${index + 1}`, name);
+      notes.push(await download(url, path).then(() => `[From Gru: your owner sent a file, saved as ${path}]`, (error) => {
+        log(`Gru: file not taken: ${error.message}`);
+        return `[From Gru: your owner sent ${name}, but it could not be downloaded. Ask them to send it again.]`;
+      }));
+    }
+    return [text, ...notes].filter(Boolean).join("\n\n");
+  }
 
   const send = (frame) => { if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(frame)); };
   const again = (ms) => { if (!closed) timer = setTimeout(() => void open(), ms); };
@@ -76,7 +108,7 @@ export function connectGru({ code, file, onMessage, onBodies = () => {}, onState
     let alive = true, ping, refused = false;
     mine.on("open", () => {
       wait = 1000;
-      send({ type: "hello" });
+      send({ type: "hello", files: true });
       for (const answer of answers.values()) send(answer);
       ping = setInterval(() => {
         if (!alive) return mine.terminate();
@@ -123,14 +155,15 @@ export function connectGru({ code, file, onMessage, onBodies = () => {}, onState
       seen.add(id);
       return send({ type: "ack", deliveryId: id });
     }
+    taking++;
     queue = queue.then(async () => {
       if (!seen.has(id)) {
-        await onMessage(frame.text, String(id));
+        await onMessage(await withFiles(frame), String(id));
         seen.add(id);
         if (seen.size > MAX_SEEN) seen.delete(seen.values().next().value);
       }
       send({ type: "ack", deliveryId: id });
-    }).catch((error) => log(`Gru: message not taken: ${error.message}`));
+    }).catch((error) => log(`Gru: message not taken: ${error.message}`)).finally(() => { taking--; });
   }
 
   /** Until Gru has it, it goes out again after every break. */
@@ -144,6 +177,8 @@ export function connectGru({ code, file, onMessage, onBodies = () => {}, onState
 
   void open();
   return {
+    /** Nothing is on its way in either direction, and nobody is asked. */
+    isQuiet: () => !taking && !answers.size && !asked.size,
     /** `attachments` are what `upload` gave, as `{ uploadId }`. */
     reply: (text, attachments = []) => tell({ type: "reply", text, ...(attachments.length ? { attachments } : {}) }),
     /**

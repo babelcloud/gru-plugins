@@ -5,21 +5,28 @@
 //   gru-bridge codex             the same with the key from before, for example for another folder
 //   gru-bridge run codex         in this window instead
 //   gru-bridge stop codex        no longer in the background
+// It keeps itself up to date (versions.js).
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { connectGru, credentials } from "../gru.js";
+import { watchVersions } from "../update.js";
 import * as antigravity from "./antigravity.js";
 import * as claude from "./claude.js";
 import * as codex from "./codex.js";
 import { sendFiles, splitFiles } from "./files.js";
 import { ABOUT, Ended, ForOwner } from "./rpc.js";
-import { addService, hasServices, removeService } from "./service.js";
+import { addService, hasServices, isService, removeService } from "./service.js";
+import { versions } from "./versions.js";
 
 const KINDS = { codex, antigravity, claude };
 const HOME = process.env.GRU_HOME || join(homedir(), ".gru");
 const TYPING_MS = 8_000;
+/** A new version takes over once nothing has happened for this long. */
+const QUIET_MS = Number(process.env.GRU_QUIET_MS) || 5 * 60_000;
+/** A new version that is not connected by then gives way to the one before. */
+const TRY_MS = Number(process.env.GRU_TRY_MS) || 3 * 60_000;
 
 /** Which words about Gru a conversation was told. */
 const TOLD = createHash("sha256").update(ABOUT).digest("hex").slice(0, 16);
@@ -43,14 +50,20 @@ async function pickFolder() {
   return folder;
 }
 
-async function connect(kind, code) {
+/** Is the agent there and signed in? */
+async function check(kind, folder) {
   const { name, start } = KINDS[kind];
-  const folder = await pickFolder();
-  // Before the code is spent: is the agent there and signed in?
   const nothing = () => {};
   const agent = await start({ folder, onSession: nothing, onAnswer: nothing, onIdle: nothing, onExit: nothing, onAsk: async () => false })
     .catch((error) => { throw error instanceof ForOwner ? error : new ForOwner(`${name} did not start on this computer. Is it installed and up to date? (${error.message})`); });
   agent.stop();
+}
+
+async function connect(kind, code) {
+  const { name } = KINDS[kind];
+  const folder = await pickFolder();
+  // Before the code is spent.
+  await check(kind, folder);
   if (!await credentials(code, keyFile(kind))) throw new ForOwner("No connection code yet. Get one in the Gru App.");
   await saveState(kind, { ...await readState(kind), folder });
   console.log(`${name} is connected to Gru and works in ${folder}.`);
@@ -63,23 +76,28 @@ async function connect(kind, code) {
 }
 
 async function run(kind) {
+  const mine = versions(HOME, kind);
+  const newer = await mine.newer();
+  // The same file of a newer version: it reads the same arguments and takes it from here.
+  if (newer) return void await import(newer);
   const { name, start } = KINDS[kind];
   let state = await readState(kind);
   /** It was started before it had a body, so without the tools for one. */
   let isBehind = false;
-  let agent = null, typing = null, said = Promise.resolve();
+  let agent = null, typing = null, said = Promise.resolve(), saying = 0, lastAt = 0;
   const log = (text) => console.log(`${new Date().toISOString()} ${text}`);
-  const idle = () => { clearInterval(typing); typing = null; gru.endApprovals(); };
+  const idle = () => { lastAt = Date.now(); clearInterval(typing); typing = null; gru.endApprovals(); };
   const busy = () => { gru.typing(); typing ??= setInterval(() => gru.typing(), TYPING_MS); };
 
   /** In the order it was said, also when a file takes its time. */
   const say = (text) => {
+    saying++;
     said = said.then(async () => {
       const split = splitFiles(text, state.folder);
       if (!split.paths.length) return void gru.reply(text);
       const sent = await sendFiles(split, gru.upload);
       gru.reply(sent.text, sent.attachments);
-    }).catch((error) => log(`answer not sent: ${error.message}`));
+    }).catch((error) => log(`answer not sent: ${error.message}`)).finally(() => { saying--; lastAt = Date.now(); });
   };
 
   /** Started with the first message, and again with the next one if it ended. */
@@ -106,8 +124,13 @@ async function run(kind) {
     return mine;
   }
 
+  // The next start goes back to the version before.
+  const trying = isService && await mine.isTry() ? setTimeout(() => { log("this version did not connect"); process.exit(1); }, TRY_MS) : undefined;
   const gru = connectGru({
-    file: keyFile(kind), log, onState: (isConnected) => log(isConnected ? "connected" : "not connected"),
+    file: keyFile(kind), log, onState: (isConnected) => {
+      log(isConnected ? "connected" : "not connected");
+      if (isConnected) { clearTimeout(trying); void mine.itWorks().catch((error) => log(error.message)); }
+    },
     onBodies: () => {
       if (state.bodies) return;
       isBehind = true;
@@ -128,11 +151,20 @@ async function run(kind) {
       }
     },
   });
+  watchVersions(async (version) => {
+    if (!await mine.canTry(version)) return;
+    await mine.prepare(version);
+    // In a window there is nobody to start it again, so there the next start takes it.
+    if (!isService) return;
+    while (typing || saying || !gru.isQuiet() || Date.now() - lastAt < QUIET_MS) await new Promise((done) => setTimeout(done, Math.min(QUIET_MS, 10_000)));
+    log(`version ${version} takes over`);
+    process.kill(process.pid, "SIGTERM");
+  }, log);
   for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { void agent?.then((there) => there.stop(), () => {}); gru.close(); idle(); setTimeout(() => process.exit(0), 200); });
 }
 
 const [first, second] = process.argv.slice(2);
-const isCommand = first === "run" || first === "stop";
+const isCommand = ["run", "stop", "check"].includes(first);
 const kind = isCommand ? second : first;
 if (!Object.hasOwn(KINDS, kind ?? "")) {
   console.error("gru-bridge codex <code> | gru-bridge antigravity <code> | gru-bridge claude <code> | gru-bridge run <agent> | gru-bridge stop <agent>");
@@ -140,6 +172,7 @@ if (!Object.hasOwn(KINDS, kind ?? "")) {
 }
 try {
   if (first === "run") await run(kind);
+  else if (first === "check") await check(kind, (await readState(kind)).folder ?? await pickFolder());
   else if (first === "stop") { await removeService(kind); console.log(`${KINDS[kind].name} is no longer connected to Gru.`); }
   else await connect(kind, second);
 } catch (error) {
