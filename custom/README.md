@@ -34,6 +34,13 @@ Each frame is a JSON object.
 - A message comes again after each new connection until you confirm it: drop a `deliveryId` you have seen.
 - Keep an answer until its `reply-ack`, and send it again with the same `id` after a break. It is stored once.
 
+## Ask before a step
+
+Send `{ "type": "approval", "id", "action", "detail", "reason" }`. `action` is `command`, `files` or `other`, and `detail` is what exactly you want to do. The owner sees it with two buttons.
+
+- The answer is a `message` with an empty `text` and `"meta": { "cardAction": { "blockId": "<your id>", "action": "approve" } }`, or `decline`. Confirm it like any message.
+- If you stop waiting, send `{ "type": "approval-end", "id", "approval": "<its id>", "why": "timeout" }`. The buttons go, and it counts as a no.
+
 ## Files
 
 Upload a file (at most 200 MB), then name it in an answer. `text` may be empty then.

@@ -48,7 +48,7 @@ async function connect(kind, code) {
   const folder = await pickFolder();
   // Before the code is spent: is the agent there and signed in?
   const nothing = () => {};
-  const agent = await start({ folder, onSession: nothing, onAnswer: nothing, onIdle: nothing, onExit: nothing })
+  const agent = await start({ folder, onSession: nothing, onAnswer: nothing, onIdle: nothing, onExit: nothing, onAsk: async () => false })
     .catch((error) => { throw error instanceof ForOwner ? error : new ForOwner(`${name} did not start on this computer. Is it installed and up to date? (${error.message})`); });
   agent.stop();
   if (!await credentials(code, keyFile(kind))) throw new ForOwner("No connection code yet. Get one in the Gru App.");
@@ -69,7 +69,7 @@ async function run(kind) {
   let isBehind = false;
   let agent = null, typing = null, said = Promise.resolve();
   const log = (text) => console.log(`${new Date().toISOString()} ${text}`);
-  const idle = () => { clearInterval(typing); typing = null; };
+  const idle = () => { clearInterval(typing); typing = null; gru.endApprovals(); };
   const busy = () => { gru.typing(); typing ??= setInterval(() => gru.typing(), TYPING_MS); };
 
   /** In the order it was said, also when a file takes its time. */
@@ -92,7 +92,7 @@ async function run(kind) {
     if (agent) return agent;
     isBehind = false;
     const mine = agent = (state.bodies ? gru.bodyServer() : Promise.resolve(null)).then((bodies) => start({
-      folder: state.folder, session: state.session, bodies, onIdle: idle,
+      folder: state.folder, session: state.session, bodies, onIdle: idle, onAsk: gru.approve,
       onSession: (session) => void saveState(kind, state = { ...state, session, told: TOLD }),
       onAnswer: say,
       onExit: () => {

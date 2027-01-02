@@ -25,11 +25,16 @@ const note = (method, params) => out({ method, params: { threadId: "t1", ...para
 on.initialize = (p, ok) => ok({});
 on["account/read"] = (p, ok) => ok({ account: { type: "chatgpt" }, requiresOpenaiAuth: true });
 on["config/read"] = (p, ok) => ok({ config: {} });
-on["thread/start"] = (p, ok) => { if (p.approvalPolicy !== "never" || p.sandbox !== "workspace-write") process.exit(1); ok({ thread: { id: "t1" } }); };
-on["thread/resume"] = (p, ok) => { heard.push("resumed " + p.threadId); ok({ thread: { id: p.threadId } }); };
+on["thread/start"] = (p, ok) => { if (p.approvalPolicy !== "on-request" || p.sandbox !== "workspace-write") process.exit(1); ok({ thread: { id: "t1" } }); };
+on["thread/resume"] = (p, ok, no) => { if (["busy", "gone"].includes(p.threadId)) return no({ code: -32600, message: p.threadId === "busy" ? "thread busy already has an active writer" : "no rollout found for thread id gone" }); heard.push("resumed " + p.threadId); ok({ thread: { id: p.threadId } }); };
 on["turn/start"] = (p, ok) => {
   const text = p.input[0].text, id = "turn" + ++n;
   if (text === "die") process.exit(1);
+  if (text === "patch") {
+    ok({ turn: { id } }); note("item/started", { item: { id: "i1", type: "fileChange", changes: [{ path: "/a" }, { path: "/b" }] } });
+    on.reply = ({ result }) => { note("item/completed", { item: { type: "agentMessage", phase: "final_answer", text: result.decision } }); note("turn/completed", { turn: { id, status: "completed" } }); };
+    return out({ id: 900, method: "item/fileChange/requestApproval", params: { itemId: "i1", reason: "to be done" } });
+  }
   if (text === "make") { ok({ turn: { id } }); note("item/completed", { item: { type: "agentMessage", phase: "final_answer", text: "Here:\\ngru-file: a b.pdf\\n\\ngru-file: /none.txt\\n" } }); note("item/completed", { item: { type: "agentMessage", phase: "final_answer", text: "after" } }); return note("turn/completed", { turn: { id, status: "completed" } }); }
   heard.push(text); ok({ turn: { id } }); note("turn/started", { turn: { id } });
   if (text === "fail") return note("turn/completed", { turn: { id, status: "failed", error: { message: "secret", codexErrorInfo: "usageLimitExceeded" } } });
@@ -49,7 +54,7 @@ on["session/prompt"] = (p, ok) => {
   if (text === "die") process.exit(1);
   if (text.startsWith("ask ")) {
     on.reply = ({ result }) => { if (result.outcome.optionId === "yes") say({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "looked" } }); ok({ stopReason: "end_turn" }); };
-    return out({ id: 900, method: "session/request_permission", params: { sessionId: "s1", toolCall: { title: "MCP Tool look", rawInput: { ServerName: text.slice(4) } }, options: [{ optionId: "yes", kind: "allow_once" }, { optionId: "no", kind: "reject_once" }] } });
+    return out({ id: 900, method: "session/request_permission", params: { sessionId: "s1", toolCall: { title: "MCP Tool look", kind: "other", rawInput: { ServerName: text.slice(4) } }, options: [{ optionId: "yes", kind: "allow_once" }, { optionId: "no", kind: "reject_once" }] } });
   }
   heard.push(p.prompt.length + text);
   say({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "looking" } });
@@ -67,9 +72,21 @@ if (session === "gone") process.exit(1);
 let heard = at < 0 ? [] : ["resumed " + session], isBusy = false;
 if (process.argv.includes("--mcp-config")) heard.push("bodies with " + process.env.GRU_BODIES_KEY);
 if (process.env.ANTHROPIC_BASE_URL) heard.push("gateway");
+const hook = (hook_event_name, command, description) => out({ type: "control_request", request_id: "r", request: { subtype: "hook_callback", input: { hook_event_name, tool_name: "Bash", tool_input: { command, description } } } });
+let steps = [];
+const answered = (said) => {
+  steps.push(said?.retry ? "may retry" : said?.permissionDecision ?? "nothing");
+  if (steps.length === 1) return hook("PreToolUse", "git push -f", "other");
+  if (steps.length < 4) return hook("PreToolUse", "git push", "second");
+  says([{ type: "text", text: steps.join(", ") }]); out({ type: "result", is_error: false }); steps = [];
+};
 const says = (content, more) => out({ type: "assistant", message: { content }, ...more });
 require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
-  const text = JSON.parse(line).message.content;
+  const sent = JSON.parse(line);
+  if (sent.type === "control_request") return;
+  if (sent.type === "control_response") return answered(sent.response.response.hookSpecificOutput);
+  const text = sent.message.content;
+  if (text === "push") return hook("PermissionDenied", "git push", "first");
   if (text === "die") process.exit(1);
   out({ type: "system", subtype: "init", session_id: session });
   out({ type: "user", isReplay: true, message: { content: text } });
@@ -82,11 +99,11 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
 });
 `;
 
-async function setUp(kind, program) {
+async function setUp(kind, program, more) {
   const home = await mkdtemp(join(tmpdir(), "gru-"));
   const agent = join(home, "agent");
   await writeFile(agent, program, { mode: 0o755 });
-  const replies = [], sent = [], uploads = [];
+  const replies = [], sent = [], uploads = [], asks = [], ends = [];
   let socket = null, n = 0;
   const server = createServer(async (req, res) => {
     const form = await new Response(Readable.toWeb(req), { headers: { "content-type": req.headers["content-type"] } }).formData();
@@ -96,12 +113,12 @@ async function setUp(kind, program) {
   });
   new WebSocketServer({ server }).on("connection", (ws) => {
     socket = ws;
-    ws.on("message", (raw) => { const frame = JSON.parse(raw); if (frame.type === "reply") { replies.push(frame.text); sent.push(frame.attachments); ws.send(JSON.stringify({ type: "reply-ack", id: frame.id })); } });
+    ws.on("message", (raw) => { const frame = JSON.parse(raw); if (frame.type === "approval") asks.push(frame); if (frame.type === "approval-end") ends.push(frame); if (frame.type === "reply") { replies.push(frame.text); sent.push(frame.attachments); ws.send(JSON.stringify({ type: "reply-ack", id: frame.id })); } });
   });
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
   await writeFile(join(home, `${kind}-key.json`), JSON.stringify({ url: `ws://127.0.0.1:${server.address().port}`, key: "grx_test" }));
   await writeFile(join(home, `${kind}.json`), JSON.stringify({ folder: home }));
-  const env = { ...process.env, GRU_HOME: home, GRU_CODEX: agent, GRU_AGY: agent, GRU_CLAUDE: agent, ANTHROPIC_BASE_URL: "http://127.0.0.1:1" };
+  const env = { ...process.env, GRU_HOME: home, GRU_CODEX: agent, GRU_AGY: agent, GRU_CLAUDE: agent, ANTHROPIC_BASE_URL: "http://127.0.0.1:1", ...more };
   let child = null;
   const begin = () => { socket = null; child = spawn(process.execPath, [MAIN, "run", kind], { env, stdio: "inherit" }); return until(() => socket); };
   const end = () => new Promise((done) => { child.on("exit", done); child.kill(); });
@@ -109,7 +126,13 @@ async function setUp(kind, program) {
   return {
     write: (text) => socket.send(JSON.stringify({ type: "message", deliveryId: String(++n), text })),
     giveBody: () => socket.send(JSON.stringify({ type: "body" })),
-    home, uploads, attachments: (count) => sent[count - 1],
+    /** The owner's answer to the step asked about at that place. */
+    decide: async (count, action) => {
+      const { type, id, ...ask } = await until(() => asks[count - 1]);
+      socket.send(JSON.stringify({ type: "message", deliveryId: String(++n), text: "", meta: { cardAction: { blockId: id, action } } }));
+      return ask;
+    },
+    asks, ends, home, uploads, attachments: (count) => sent[count - 1],
     answer: (count) => until(() => replies.length >= count && replies[count - 1]),
     state: async () => JSON.parse(await readFile(join(home, `${kind}.json`), "utf8")),
     again: async () => { await end(); await begin(); },
@@ -160,10 +183,51 @@ test("Antigravity: says where it is once, sends what it said last, and goes on a
   agy.write("ask gru_bodies");
   assert.equal(await agy.answer(4), "looked");
   agy.write("ask other");
-  assert.match(await agy.answer(5), /only do this after .*MCP Tool look/);
+  assert.deepEqual(await agy.decide(1, "decline"), { action: "other", detail: "MCP Tool look" });
+  assert.match(await agy.answer(5), /not allowed: MCP Tool look/);
   agy.write("die");
   assert.match(await agy.answer(6), /stopped|could not/);
   await agy.close();
+});
+
+test("Codex: the owner decides about a step, and a conversation in use elsewhere is not replaced", async () => {
+  const codex = await setUp("codex", CODEX);
+  codex.write("patch");
+  assert.deepEqual(await codex.decide(1, "approve"), { action: "files", detail: "/a\n/b", reason: "to be done" });
+  assert.equal(await codex.answer(1), "accept");
+  codex.write("patch");
+  await codex.decide(2, "decline");
+  assert.equal(await codex.answer(2), "decline");
+  const open = async (session) => { await writeFile(join(codex.home, "codex.json"), JSON.stringify({ ...await codex.state(), session })); await codex.again(); codex.write("hi"); };
+  await open("busy");
+  assert.match(await codex.answer(3), /open in another Codex window/);
+  assert.equal((await codex.state()).session, "busy");
+  await open("gone");
+  assert.match(await codex.answer(4), /hi$/);
+  assert.equal((await codex.state()).session, "t1");
+  await codex.close();
+});
+
+test("No answer in time is a no, and a late yes does nothing", async () => {
+  const codex = await setUp("codex", CODEX, { GRU_APPROVAL_MS: "50" });
+  codex.write("patch");
+  assert.equal(await codex.answer(1), "decline");
+  await until(() => codex.ends.length);
+  assert.deepEqual([codex.ends[0].approval, codex.ends[0].why], [codex.asks[0].id, "timeout"]);
+  await codex.decide(1, "approve");
+  assert.match(await codex.answer(2), /not waiting any more/);
+  await codex.close();
+});
+
+test("Claude Code: what was refused and then allowed runs once, and only exactly that", async () => {
+  const claude = await setUp("claude", CLAUDE);
+  claude.write("push");
+  assert.deepEqual(await claude.decide(1, "approve"), { action: "command", detail: "git push" });
+  assert.equal(await claude.answer(1), "may retry, nothing, allow, nothing");
+  claude.write("push");
+  await claude.decide(2, "decline");
+  assert.equal(await claude.answer(2), "nothing, nothing, nothing, nothing");
+  await claude.close();
 });
 
 test("Claude Code: one conversation as its owner's own, a message during the work, bodies given later, a new one when the old is gone", async () => {

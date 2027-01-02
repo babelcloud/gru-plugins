@@ -38,7 +38,8 @@ npm install --prefix ~/.gru github:babelcloud/gru-plugins
 - Your agent calls `https://app.gru.ai`. No port is opened on your computer.
 - The key is kept in a file that only you can read: `~/.openclaw/gru/key.json`, `~/.hermes/gru/key.json` or `~/.pi/agent/gru.json`. Remove the agent in the Gru App and the key stops working.
 - `gru-bridge` uses the Claude Code, Codex or Antigravity you have, signed in as you are, and does not read your sign-in. It keeps its key, conversation and log in `~/.gru`.
-- Claude Code runs in its mode "auto". Codex may change files in its folder only, unless your Codex settings have a `sandbox_mode`. Antigravity edits files and runs what is safe. What they make reaches the chat as a file when they mean to send it (up to 200 MB). Nothing can be approved from the chat: what would need it is not done, and the agent says so.
+- Claude Code runs in its mode "auto". Codex may change files in its folder only, unless your Codex settings have a `sandbox_mode`. Antigravity edits files and runs what is safe. What they make reaches the chat as a file when they mean to send it (up to 200 MB). What needs your permission is shown in the chat with two buttons, and your phone tells you. No answer within 10 minutes is a no. A Codex whose settings say `approval_policy = "never"` does not ask.
+- Update: run the `npm install` above again, then `gru-bridge` with the name of the agent, in its folder. It keeps the chat.
 - While your computer is off or asleep, messages wait. On Windows, `gru-bridge` is there while its window is open.
 - Pi is there while it runs. Without a terminal: `GRU_CODE=<code> pi --mode rpc`.
 - After an update of this plugin, OpenClaw, Hermes and Pi have two tools for bodies, `gru_body_functions` and `gru_body_call`. The others get them when you give them their first body. They may use what the body offers without asking you.

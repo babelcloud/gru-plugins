@@ -15,16 +15,18 @@ const MODES = ["auto", "accept-edits"];
 export const name = "Antigravity";
 
 /** As in codex.js. */
-export async function start({ folder, session, bodies, onSession, onAnswer, onIdle, onExit }) {
+export async function start({ folder, session, bodies, onSession, onAnswer, onIdle, onExit, onAsk }) {
   let said = "", refused = "", running = 0, isTold = Boolean(session), id = null;
   const between = progress(onAnswer);
   const program = startProgram({
     command: process.env.GRU_AGY || (existsSync(INSTALLED) ? INSTALLED : "agy"), args: ["acp"], cwd: folder, onExit: () => { between.done(); onExit(); },
-    onRequest: (method, params) => {
+    onRequest: async (method, params) => {
       if (method !== "session/request_permission") return null;
-      // The owner gave it its bodies to use. Everything else would wait for somebody at this computer.
-      const wanted = params.toolCall?.rawInput?.ServerName === BODIES ? "allow_once" : "reject_once";
-      if (wanted === "reject_once") refused = params.toolCall?.title ?? "something";
+      const step = params.toolCall ?? {};
+      // The owner gave it its bodies to use.
+      const isAllowed = step.rawInput?.ServerName === BODIES || await onAsk(asAsk(step));
+      if (!isAllowed) refused = step.title ?? "something";
+      const wanted = isAllowed ? "allow_once" : "reject_once";
       const choice = params.options.find(({ kind }) => kind === wanted);
       return { outcome: choice ? { outcome: "selected", optionId: choice.optionId } : { outcome: "cancelled" } };
     },
@@ -44,11 +46,11 @@ export async function start({ folder, session, bodies, onSession, onAnswer, onId
     said = "";
     between.done();
     // A no from us ends its turn, often without a word.
-    if (text || refused) onAnswer(text || `Antigravity stopped: it may only do this after somebody allows it on your computer: ${refused}`);
+    if (text || refused) onAnswer(text || `Antigravity stopped, because this was not allowed: ${refused}`);
     refused = "";
   };
   try {
-    await program.call("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "gru", title: "Gru", version: "0.2.0" } });
+    await program.call("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "gru", title: "Gru", version: "0.3.0" } });
     const where = { cwd: folder, mcpServers: bodies ? [{ type: "http", name: BODIES, url: bodies.url, headers: [{ name: "Authorization", value: `Bearer ${bodies.key}` }] }] : [] };
     let opened = session && await program.call("session/resume", { ...where, sessionId: session }).catch(() => null);
     if (opened) id = session;
@@ -80,4 +82,12 @@ export async function start({ folder, session, bodies, onSession, onAnswer, onId
     },
     stop: program.stop,
   };
+}
+
+/** A step as the owner sees it. */
+function asAsk({ kind, title, rawInput, locations }) {
+  if (kind === "execute") return { action: "command", detail: rawInput?.CommandLine ?? rawInput?.command ?? title };
+  const files = (locations ?? []).map(({ path }) => path).join("\n");
+  if (kind === "edit" && files) return { action: "files", detail: files };
+  return { action: "other", detail: title };
 }

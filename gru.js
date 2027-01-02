@@ -12,6 +12,8 @@ const REFUSED_MS = 5 * 60_000;
 const MAX_SEEN = 1000;
 /** A body can take its time: somebody speaks, a door locks. */
 const BODY_MS = 120_000;
+/** How long a step waits for its owner. */
+const APPROVAL_MS = Number(process.env.GRU_APPROVAL_MS) || 10 * 60_000;
 
 class CodeRefused extends Error {}
 
@@ -48,6 +50,8 @@ export function connectGru({ code, file, onMessage, onBodies = () => {}, onState
   const seen = new Set();
   /** Answers Gru has not confirmed. They go out again after a break, and Gru takes each once. */
   const answers = new Map();
+  /** Steps the owner was asked about, each with what to do with the answer. */
+  const asked = new Map();
   let ws = null, closed = false, wait = 1000, timer = null, queue = Promise.resolve();
 
   const send = (frame) => { if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(frame)); };
@@ -106,10 +110,19 @@ export function connectGru({ code, file, onMessage, onBodies = () => {}, onState
 
   function receive(frame) {
     if (frame.type === "reply-ack") answers.delete(frame.id);
-    else if (frame.type === "error") { log(`Gru: answer not taken (${frame.error})`); answers.delete(frame.id); }
+    else if (frame.type === "error") { log(`Gru: answer not taken (${frame.error})`); answers.delete(frame.id); asked.get(frame.id)?.(false); }
     if (frame.type === "body") onBodies();
     if (frame.type !== "message") return;
     const id = frame.deliveryId;
+    if (frame.meta?.cardAction) {
+      const { blockId, action } = frame.meta.cardAction;
+      const isAllowed = action === "approve";
+      if (asked.has(blockId)) asked.get(blockId)(isAllowed);
+      // Comes again if its ack was lost, and after this program has ended.
+      else if (isAllowed && !seen.has(id)) tell({ type: "reply", text: "That step is not waiting any more, so nothing was done. Ask me again." });
+      seen.add(id);
+      return send({ type: "ack", deliveryId: id });
+    }
     queue = queue.then(async () => {
       if (!seen.has(id)) {
         await onMessage(frame.text, String(id));
@@ -120,16 +133,32 @@ export function connectGru({ code, file, onMessage, onBodies = () => {}, onState
     }).catch((error) => log(`Gru: message not taken: ${error.message}`));
   }
 
+  /** Until Gru has it, it goes out again after every break. */
+  function tell(frame) {
+    const id = randomUUID();
+    const answer = { ...frame, id };
+    answers.set(id, answer);
+    send(answer);
+    return id;
+  }
+
   void open();
   return {
     /** `attachments` are what `upload` gave, as `{ uploadId }`. */
-    reply(text, attachments = []) {
-      const id = randomUUID();
-      const answer = { type: "reply", id, text, ...(attachments.length ? { attachments } : {}) };
-      answers.set(id, answer);
-      send(answer);
-      return id;
-    },
+    reply: (text, attachments = []) => tell({ type: "reply", text, ...(attachments.length ? { attachments } : {}) }),
+    /**
+     * Asks the owner whether a step may be done, and resolves with true or false. No answer in time is a no.
+     * `action` is "command", "files" or "other", `detail` what exactly, `reason` why, if the agent says so.
+     */
+    approve: ({ action, detail, reason }) => new Promise((resolve) => {
+      const id = tell({ type: "approval", action, detail, reason });
+      const timer = setTimeout(() => end("timeout"), APPROVAL_MS);
+      const settle = (isAllowed) => { clearTimeout(timer); asked.delete(id); resolve(isAllowed); };
+      const end = (why) => { settle(false); tell({ type: "approval-end", approval: id, why }); };
+      asked.set(id, Object.assign(settle, { end }));
+    }),
+    /** The work is over, so nothing waits for an answer. */
+    endApprovals() { for (const { end } of [...asked.values()]) end("over"); },
     /** A file for an answer. Tries again for some minutes while Gru is away. */
     async upload(blob, name) {
       for (let tries = 0, pause = 1000; ; tries++, pause = Math.min(pause * 2, RETRY_MAX_MS)) {
@@ -155,7 +184,8 @@ export function connectGru({ code, file, onMessage, onBodies = () => {}, onState
       if (!result) throw new Error(error?.message ?? `Gru answered ${answer.status}`);
       return result;
     },
-    typing: () => send({ type: "typing" }),
+    /** Not while it waits for the owner. */
+    typing: () => { if (!asked.size) send({ type: "typing" }); },
     close() {
       closed = true;
       clearTimeout(timer);

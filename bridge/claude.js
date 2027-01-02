@@ -14,10 +14,23 @@ const REASONS = {
 };
 const FAILED = "Claude Code could not answer. Open Claude Code on your computer to see why.";
 
+/** Longer than a step waits for the owner. */
+const WAIT_S = 1200;
+
 export const name = "Claude Code";
 
+/** What it says about a command may differ when it tries again. */
+const withoutNote = ({ description, ...input } = {}) => input;
+/** A step as the owner sees it. */
+function asAsk(tool, input = {}) {
+  if (tool === "Bash") return { action: "command", detail: input.command };
+  const file = input.file_path ?? input.notebook_path;
+  if (file) return { action: tool === "Read" ? "other" : "files", detail: tool === "Read" ? `Read ${file}` : file };
+  return { action: "other", detail: `${tool} ${JSON.stringify(input)}` };
+}
+
 /** As in codex.js. */
-export async function start({ folder, session, bodies, onSession, onAnswer, onIdle, onExit }) {
+export async function start({ folder, session, bodies, onSession, onAnswer, onIdle, onExit, onAsk }) {
   const command = process.env.GRU_CLAUDE || "claude";
   // It is the owner's own one, signed in as it is, also where this program was started from inside another Claude Code.
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key === "CLAUDE_CONFIG_DIR" || !/^(CLAUDE|ANTHROPIC_)/.test(key)));
@@ -36,12 +49,19 @@ export async function start({ folder, session, bodies, onSession, onAnswer, onId
       command, cwd: folder, env: { ...env, ...(bodies ? { GRU_BODIES_KEY: bodies.key } : {}) },
       args: [
         "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--replay-user-messages",
-        // The freest one that still keeps it from what cannot be undone. Nobody is asked: what would need it is refused.
-        "--permission-mode", "auto", "--append-system-prompt", ABOUT,
+        // The freest one that still keeps it from what cannot be undone. What it refuses, and what the owner's own rules
+        // want to be asked about, comes to us.
+        "--permission-mode", "auto", "--permission-prompt-tool", "stdio", "--disallowedTools", "AskUserQuestion,EnterPlanMode", "--append-system-prompt", ABOUT,
         ...(bodies ? ["--mcp-config", JSON.stringify({ mcpServers: { gru_bodies: { type: "http", url: bodies.url, headers: { Authorization: "Bearer ${GRU_BODIES_KEY}" } } } }), "--allowedTools", "mcp__gru_bodies"] : []),
         ...(session ? ["--resume", session] : []),
       ],
-      onMessage: receive,
+      onMessage: (message) => {
+        if (message.type !== "control_request") return receive(message);
+        const from = program;
+        void permission(message.request).then((response) => from.write({ type: "control_response", response: response
+          ? { subtype: "success", request_id: message.request_id, response }
+          : { subtype: "error", request_id: message.request_id, error: "not supported" } }));
+      },
       onExit: () => {
         // The conversation is not there any more: a new one.
         if (session && !hasBegun && !isStopped && open.length) {
@@ -54,6 +74,25 @@ export async function start({ folder, session, bodies, onSession, onAnswer, onId
         onExit();
       },
     });
+    program.write({ type: "control_request", request_id: "hello", request: { subtype: "initialize", hooks: {
+      PermissionDenied: [{ hookCallbackIds: ["denied"], timeout: WAIT_S }], PreToolUse: [{ hookCallbackIds: ["before"] }],
+    } } });
+  }
+  /** What the owner allowed after it was refused, until it is tried again. */
+  const allowed = new Set();
+  async function permission({ subtype, tool_name, input, decision_reason }) {
+    if (subtype === "can_use_tool") {
+      return await onAsk({ ...asAsk(tool_name, input), reason: decision_reason }) ? { behavior: "allow", updatedInput: input } : { behavior: "deny", message: "Your owner did not allow it." };
+    }
+    if (subtype !== "hook_callback") return null;
+    const { hook_event_name: event, tool_input } = input, step = JSON.stringify([input.tool_name, withoutNote(tool_input)]);
+    if (event === "PermissionDenied" && await onAsk(asAsk(input.tool_name, tool_input))) {
+      allowed.add(step);
+      return { hookSpecificOutput: { hookEventName: event, retry: true } };
+    }
+    // Once, and only exactly this.
+    if (event === "PreToolUse" && allowed.delete(step)) return { hookSpecificOutput: { hookEventName: event, permissionDecision: "allow", permissionDecisionReason: "Its owner allowed it" } };
+    return {};
   }
   const write = (text) => program.write({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null });
 
@@ -83,6 +122,7 @@ export async function start({ folder, session, bodies, onSession, onAnswer, onId
       if (text) onAnswer(text);
       if (message.is_error) onAnswer(failed ?? FAILED);
       failed = null;
+      allowed.clear();
       isWorking = open.length > 0;
       if (!isWorking) onIdle();
     }
